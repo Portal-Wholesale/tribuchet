@@ -122,6 +122,11 @@ impl Router {
         self.builds.lock().unwrap().remove(build_id);
     }
 
+    /// Builds dispatched to this worker that have not settled yet.
+    fn in_flight(&self) -> usize {
+        self.builds.lock().unwrap().len()
+    }
+
     fn close_all(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.builds.lock().unwrap().clear();
@@ -307,8 +312,11 @@ async fn worker_loop(
             if let Some(job) = state.take_job_by_key(worker_id).await {
                 break job;
             }
-            if live.free_slots.load(Ordering::SeqCst) > 0
-                && let Some(job) = state.take_job(&caps, worker_id).await
+            if may_dispatch(
+                live.free_slots.load(Ordering::SeqCst),
+                router.in_flight(),
+                register.max_jobs,
+            ) && let Some(job) = state.take_job(&caps, worker_id).await
             {
                 live.free_slots.fetch_sub(1, Ordering::SeqCst);
                 break job;
@@ -353,6 +361,18 @@ async fn worker_loop(
     drop(caps_guard);
     state.fail_unservable().await;
     tracing::info!(worker = register.worker_name, "worker disconnected");
+}
+
+/// Whether to hand a worker another build. `free_slots` is the capacity
+/// the worker last declared, which it sends after each assignment it
+/// handles; one sent before later assignments reached it overwrites the
+/// hub's decrements, so it alone let a burst of ready builds pile onto
+/// one worker (cms main build 18828: 14 builds on a 5-slot worker, the
+/// unslotted ones killed by Nix's 1200 s silence limit). Builds still in
+/// flight cap it at the worker's slots plus the one lookahead build the
+/// worker stages.
+fn may_dispatch(free_slots: u32, in_flight: usize, max_jobs: u32) -> bool {
+    free_slots > 0 && in_flight <= max_jobs as usize
 }
 
 /// Run one dispatched job and settle it: finish, requeue or fail.
@@ -401,5 +421,20 @@ async fn supervise_job(
         .await;
         job.replay.publish(attach_event::Event::Error(err)).await;
         state.finish(&job).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_dispatch;
+
+    #[test]
+    fn stale_capacity_cannot_overfill_a_worker() {
+        // 5 slots: five running builds plus one lookahead, then stop, even
+        // while a stale RequestJob still reports free slots.
+        assert!(may_dispatch(5, 0, 5));
+        assert!(may_dispatch(5, 5, 5));
+        assert!(!may_dispatch(5, 6, 5));
+        assert!(!may_dispatch(0, 0, 5));
     }
 }
