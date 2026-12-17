@@ -49,6 +49,13 @@ pub fn run(build_json: &Path, socket: &Path) -> Result<()> {
 /// far longer than this.
 const RECONNECT_ATTEMPTS: u32 = 30;
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+/// Between notices while the hub holds the build in its queue. The hub
+/// sends nothing before dispatch, and Nix counts max-silent-time from the
+/// moment it starts this shim, so a build queued behind busy workers was
+/// killed before it ran ("timed out after 1200 seconds" on
+/// Portal-Wholesale/cms main builds 21378 to 21398, none dispatched). The
+/// worker covers the later wait for a slot.
+const QUEUED_NOTICE_INTERVAL: Duration = Duration::from_secs(300);
 
 async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) -> Result<i32> {
     if build
@@ -117,6 +124,31 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
                 tokio::time::sleep(RECONNECT_DELAY).await;
             }
         }
+    }
+}
+
+/// Prints a line every QUEUED_NOTICE_INTERVAL while the build waits in
+/// the hub's queue, so the submitting Nix does not kill it as silent.
+struct QueuedNotices(tokio::task::JoinHandle<()>);
+
+impl QueuedNotices {
+    fn start(system: String) -> Self {
+        Self(tokio::spawn(async move {
+            let since = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(QUEUED_NOTICE_INTERVAL).await;
+                eprintln!(
+                    "tribuchet: queued for a {system} worker ({} min)",
+                    since.elapsed().as_secs() / 60
+                );
+            }
+        }))
+    }
+}
+
+impl Drop for QueuedNotices {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -193,6 +225,10 @@ async fn attempt_build(
         Err(e) => return Err(err_ctx("submitting build")(e)),
     };
 
+    // Speaks for the build until the hub dispatches it; dropping the
+    // guard (dispatch, result or any early return) stops it.
+    let mut queued = Some(QueuedNotices::start(req.system.clone()));
+
     let mut unpackers: HashMap<String, Unpacker> = HashMap::default();
     // BTreeSet dedupes events replayed across reconnects and gives
     // result.json a stable order.
@@ -229,6 +265,7 @@ async fn attempt_build(
                 added_paths.insert(path);
             }
             Some(attach_event::Event::Dispatched(worker)) => {
+                drop(queued.take());
                 eprintln!("tribuchet: building on {worker}");
             }
             Some(attach_event::Event::OutputRestart(path)) => {
